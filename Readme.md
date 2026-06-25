@@ -1,10 +1,13 @@
-# Docker Container-to-Cloud Container Communication Demo
+# Docker Container-to-Container Communication Demo
 
-This project demonstrates real Docker container communication across a network.
+This project demonstrates Docker containers communicating over a real network.
 
-A local client container runs on a laptop and communicates with a cloud server container running on a VPS. The cloud container replies individually to each client and stores every transaction with timestamp in JSON format.
+A **cloud server container** runs on a VPS, and one or more **client webapp containers** run on laptops.
+When a user clicks the **Connect to Cloud Container** button, the local client container sends a request to the cloud container. The cloud container replies individually and stores each transaction with a timestamp in JSON format.
 
-## Demo Architecture
+---
+
+## 1. Demo Architecture
 
 ```text
 Browser
@@ -13,7 +16,7 @@ Browser
   v
 Local Client WebApp Container
   |
-  | HTTP request
+  | HTTP POST request
   v
 Cloudflare Temporary Tunnel
   |
@@ -25,13 +28,17 @@ VPS Cloud Server Container
 Local Client WebApp Container
 ```
 
-Example response:
+Example:
 
 ```text
-Hello to server1, from the cloud container
+server1 sends:
+"Hi to the cloud container from server1"
+
+Cloud replies:
+"Hello to server1, from the cloud container"
 ```
 
-The cloud server also stores transaction history:
+The cloud server stores transactions like:
 
 ```json
 {
@@ -45,21 +52,35 @@ The cloud server also stores transaction history:
 
 ---
 
-# 1. Repository Structure
+## 2. Repository Structure
+
+Recommended structure:
 
 ```text
-docker-client-webapp-demo/
-├── app.py
-├── requirements.txt
-├── Dockerfile
+docker-container-network-demo/
+├── cloud-server/
+│   ├── server.py
+│   ├── requirements.txt
+│   ├── Dockerfile
+│   └── data/
+│       └── .gitkeep
+│
+├── client-webapp/
+│   ├── app.py
+│   ├── requirements.txt
+│   └── Dockerfile
+│
+├── .gitignore
 └── README.md
 ```
 
-Important: the Dockerfile must be named exactly:
+Important:
 
 ```text
 Dockerfile
 ```
+
+must be named exactly `Dockerfile`.
 
 Not:
 
@@ -69,7 +90,7 @@ Dockerfile.txt
 
 ---
 
-# 2. Requirements
+# 3. Prerequisites
 
 ## On VPS / Cloud Server
 
@@ -78,48 +99,254 @@ Required:
 ```text
 Docker installed
 cloudflared installed
-cloud server container image already built
+Internet access
+SSH access to VPS
 ```
 
-## On Team Member Laptop
+## On Client Laptop
 
 Required:
 
 ```text
 Docker Desktop installed and running
-Project folder cloned/downloaded
-Internet connection
+Internet access
+This repository cloned/downloaded
 ```
 
 ---
 
-# 3. Cloud/VPS Setup
+# 4. Cloud Server Container Setup
 
-The VPS is controlled by the demo host.
+These steps must be performed on the VPS.
 
-SSH into the VPS.
-
-## Step 1: Check cloud server container
+Go to the cloud server folder:
 
 ```bash
-docker ps -a
-```
-
-If the container exists but is stopped:
-
-```bash
-docker start cloud-container
-```
-
-Check running containers:
-
-```bash
-docker ps
+cd docker-container-network-demo/cloud-server
 ```
 
 ---
 
-## Step 2: Test cloud container locally on VPS
+## 4.1 Create `server.py`
+
+Create this file:
+
+```bash
+nano server.py
+```
+
+Paste:
+
+```python
+from flask import Flask, request, jsonify
+from datetime import datetime, timezone
+import json
+import os
+import threading
+
+app = Flask(__name__)
+
+LOG_FILE = "/data/transactions.json"
+DEMO_TOKEN = os.environ.get("DEMO_TOKEN", "change-this-token")
+lock = threading.Lock()
+
+
+def current_timestamp():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ensure_log_file():
+    os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+
+    if not os.path.exists(LOG_FILE):
+        with open(LOG_FILE, "w", encoding="utf-8") as file:
+            json.dump([], file, indent=4)
+
+
+def read_transactions():
+    ensure_log_file()
+
+    try:
+        with open(LOG_FILE, "r", encoding="utf-8") as file:
+            return json.load(file)
+    except json.JSONDecodeError:
+        return []
+
+
+def write_transactions(transactions):
+    with open(LOG_FILE, "w", encoding="utf-8") as file:
+        json.dump(transactions, file, indent=4)
+
+
+@app.route("/", methods=["GET"])
+def home():
+    return jsonify({
+        "status": "running",
+        "container": "cloud-container",
+        "message": "Cloud container is ready"
+    })
+
+
+@app.route("/hello", methods=["POST"])
+def hello():
+    token = request.headers.get("X-Demo-Token")
+
+    if token != DEMO_TOKEN:
+        return jsonify({
+            "status": "blocked",
+            "message": "Invalid or missing demo token"
+        }), 401
+
+    data = request.get_json(silent=True) or {}
+
+    client_id = data.get("client_id", "unknown-client")
+    message = data.get("message", "No message received")
+
+    reply = f"Hello to {client_id}, from the cloud container"
+
+    transaction = {
+        "timestamp": current_timestamp(),
+        "client_id": client_id,
+        "message_received": message,
+        "reply_sent": reply,
+        "client_ip": request.headers.get("CF-Connecting-IP", request.remote_addr)
+    }
+
+    with lock:
+        transactions = read_transactions()
+        transactions.append(transaction)
+        write_transactions(transactions)
+
+    print(f"[{transaction['timestamp']}] {client_id} said: {message}")
+
+    return jsonify({
+        "status": "success",
+        "reply": reply,
+        "transaction": transaction
+    })
+
+
+@app.route("/transactions", methods=["GET"])
+def transactions():
+    token = request.headers.get("X-Demo-Token")
+
+    if token != DEMO_TOKEN:
+        return jsonify({
+            "status": "blocked",
+            "message": "Invalid or missing demo token"
+        }), 401
+
+    with lock:
+        all_transactions = read_transactions()
+
+    return jsonify({
+        "total_transactions": len(all_transactions),
+        "transactions": all_transactions
+    })
+
+
+if __name__ == "__main__":
+    ensure_log_file()
+    app.run(host="0.0.0.0", port=5000)
+```
+
+---
+
+## 4.2 Create `requirements.txt`
+
+```bash
+nano requirements.txt
+```
+
+Paste:
+
+```text
+flask
+```
+
+---
+
+## 4.3 Create Cloud Server `Dockerfile`
+
+```bash
+nano Dockerfile
+```
+
+Paste:
+
+```dockerfile
+FROM python:3.12-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY server.py .
+
+EXPOSE 5000
+
+CMD ["python", "server.py"]
+```
+
+---
+
+## 4.4 Create data folder
+
+```bash
+mkdir -p data
+```
+
+Optional:
+
+```bash
+touch data/.gitkeep
+```
+
+---
+
+## 4.5 Build Cloud Server Image
+
+```bash
+docker build -t cloud-message-server .
+```
+
+---
+
+## 4.6 Run Cloud Server Container
+
+Use a demo token. The same token must be used by the client container.
+
+Example token:
+
+```text
+secret-sauce
+```
+
+Run:
+
+```bash
+docker run -d \
+  --name cloud-container \
+  -p 127.0.0.1:5000:5000 \
+  -v $(pwd)/data:/data \
+  -e DEMO_TOKEN="secret-sauce" \
+  cloud-message-server
+```
+
+Important:
+
+```bash
+-p 127.0.0.1:5000:5000
+```
+
+means the cloud container is exposed only to the VPS local machine.
+It is not directly exposed to the public internet.
+
+---
+
+## 4.7 Test Cloud Container on VPS
 
 ```bash
 curl http://localhost:5000
@@ -135,7 +362,7 @@ Expected response:
 }
 ```
 
-Test transaction endpoint:
+Test transactions:
 
 ```bash
 curl http://localhost:5000/transactions \
@@ -151,11 +378,11 @@ Expected response:
 }
 ```
 
-Old transactions may also appear if previous demo data exists.
+Old transactions may appear if the demo was already used.
 
 ---
 
-## Step 3: Start Cloudflare tunnel
+# 5. Start Temporary Cloudflare Tunnel
 
 Run this on the VPS:
 
@@ -163,97 +390,404 @@ Run this on the VPS:
 cloudflared tunnel --url http://localhost:5000
 ```
 
+Correct format:
+
+```text
+http://localhost:5000
+```
+
+Wrong format:
+
+```text
+http:localhost:5000
+```
+
 Cloudflare will generate a temporary URL like:
 
 ```text
-https://example-random-name.trycloudflare.com
+https://random-demo-url.trycloudflare.com
 ```
 
 Keep this terminal running during the demo.
 
-This URL is temporary. If the tunnel is stopped, the URL stops working.
+This URL is temporary. If the tunnel is stopped, the URL becomes invalid.
 
 ---
 
-# 4. Local Client Setup on Team Member Laptop
+# 6. Client WebApp Container Setup
 
-Each team member only needs to run the client webapp container.
+These steps must be performed on each laptop that will run a client container.
 
-They do not need VPS access.
+Go to the client folder:
 
-They do not need cloudflared.
+```powershell
+cd docker-container-network-demo\client-webapp
+```
 
-They only need:
+---
+
+## 6.1 Create `app.py`
+
+Create:
+
+```powershell
+notepad app.py
+```
+
+Paste:
+
+```python
+from flask import Flask, jsonify, render_template_string
+import os
+import socket
+import time
+import requests
+
+app = Flask(__name__)
+
+CLOUD_URL = os.environ.get("CLOUD_URL", "").rstrip("/")
+DEMO_TOKEN = os.environ.get("DEMO_TOKEN", "")
+CLIENT_ID = os.environ.get("CLIENT_ID", socket.gethostname())
+
+HTML_PAGE = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Docker Cloud Communication Demo</title>
+    <style>
+        body {
+            margin: 0;
+            font-family: Arial, sans-serif;
+            background: #0f172a;
+            color: #e5e7eb;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+        }
+
+        .card {
+            width: 760px;
+            background: #111827;
+            border: 1px solid #334155;
+            border-radius: 18px;
+            padding: 30px;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.35);
+        }
+
+        h1 {
+            margin-top: 0;
+            color: #ffffff;
+            font-size: 28px;
+        }
+
+        .info {
+            background: #020617;
+            border: 1px solid #1e293b;
+            padding: 15px;
+            border-radius: 12px;
+            margin-bottom: 20px;
+            line-height: 1.7;
+        }
+
+        button {
+            background: #2563eb;
+            color: white;
+            border: none;
+            padding: 14px 22px;
+            border-radius: 10px;
+            font-size: 16px;
+            cursor: pointer;
+            margin-right: 10px;
+        }
+
+        button:hover {
+            background: #1d4ed8;
+        }
+
+        .secondary {
+            background: #475569;
+        }
+
+        .secondary:hover {
+            background: #334155;
+        }
+
+        .status {
+            margin-top: 20px;
+            padding: 16px;
+            background: #020617;
+            border-radius: 12px;
+            border: 1px solid #1e293b;
+            min-height: 150px;
+            white-space: pre-wrap;
+            overflow-x: auto;
+        }
+
+        .timer {
+            margin-top: 20px;
+            font-size: 18px;
+            color: #38bdf8;
+        }
+
+        .success {
+            color: #22c55e;
+        }
+
+        .error {
+            color: #ef4444;
+        }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h1>Docker Container Network Demo</h1>
+
+        <div class="info">
+            <strong>Local Client Container ID:</strong> {{ client_id }} <br>
+            <strong>Cloud Target:</strong> Configured through CLOUD_URL <br>
+            <strong>Flow:</strong> Local Docker Container → Cloudflare Tunnel → VPS Docker Container
+        </div>
+
+        <button onclick="connectToCloud()">Connect to Cloud Container</button>
+        <button class="secondary" onclick="getTransactions()">View Transactions</button>
+
+        <div class="timer" id="timer">No connection yet</div>
+
+        <div class="status" id="output">Press the button to start communication.</div>
+    </div>
+
+    <script>
+        let lastConnectionTime = null;
+
+        function updateTimer() {
+            const timer = document.getElementById("timer");
+
+            if (!lastConnectionTime) {
+                timer.innerText = "No connection yet";
+                return;
+            }
+
+            const now = new Date();
+            const seconds = Math.floor((now - lastConnectionTime) / 1000);
+            timer.innerText = seconds + " seconds since last connection";
+        }
+
+        setInterval(updateTimer, 1000);
+
+        async function connectToCloud() {
+            const output = document.getElementById("output");
+            output.innerHTML = "Connecting to cloud container...";
+
+            try {
+                const response = await fetch("/connect", {
+                    method: "POST"
+                });
+
+                const data = await response.json();
+                lastConnectionTime = new Date();
+
+                output.innerHTML =
+                    "<span class='success'>Connection Successful</span>\\n\\n" +
+                    JSON.stringify(data, null, 2);
+            } catch (error) {
+                output.innerHTML =
+                    "<span class='error'>Connection Failed</span>\\n\\n" +
+                    error;
+            }
+        }
+
+        async function getTransactions() {
+            const output = document.getElementById("output");
+            output.innerHTML = "Fetching transaction history...";
+
+            try {
+                const response = await fetch("/transactions");
+                const data = await response.json();
+
+                output.innerHTML =
+                    "<span class='success'>Transaction History</span>\\n\\n" +
+                    JSON.stringify(data, null, 2);
+            } catch (error) {
+                output.innerHTML =
+                    "<span class='error'>Failed to fetch transactions</span>\\n\\n" +
+                    error;
+            }
+        }
+    </script>
+</body>
+</html>
+"""
+
+
+@app.route("/", methods=["GET"])
+def home():
+    return render_template_string(HTML_PAGE, client_id=CLIENT_ID)
+
+
+@app.route("/connect", methods=["POST"])
+def connect():
+    if not CLOUD_URL:
+        return jsonify({
+            "status": "error",
+            "message": "CLOUD_URL is not configured"
+        }), 500
+
+    payload = {
+        "client_id": CLIENT_ID,
+        "message": f"Hi to the cloud container from {CLIENT_ID}"
+    }
+
+    headers = {
+        "Content-Type": "application/json",
+        "X-Demo-Token": DEMO_TOKEN
+    }
+
+    start_time = time.time()
+
+    try:
+        cloud_response = requests.post(
+            f"{CLOUD_URL}/hello",
+            json=payload,
+            headers=headers,
+            timeout=10
+        )
+
+        round_trip_ms = round((time.time() - start_time) * 1000, 2)
+
+        try:
+            cloud_response_body = cloud_response.json()
+        except Exception:
+            cloud_response_body = cloud_response.text
+
+        return jsonify({
+            "local_client_container": CLIENT_ID,
+            "message_sent_to_cloud": payload["message"],
+            "cloud_http_status": cloud_response.status_code,
+            "round_trip_time_ms": round_trip_ms,
+            "cloud_response": cloud_response_body
+        })
+
+    except Exception as error:
+        return jsonify({
+            "status": "error",
+            "local_client_container": CLIENT_ID,
+            "message": "Failed to communicate with cloud container",
+            "error": str(error)
+        }), 500
+
+
+@app.route("/transactions", methods=["GET"])
+def transactions():
+    if not CLOUD_URL:
+        return jsonify({
+            "status": "error",
+            "message": "CLOUD_URL is not configured"
+        }), 500
+
+    headers = {
+        "X-Demo-Token": DEMO_TOKEN
+    }
+
+    try:
+        cloud_response = requests.get(
+            f"{CLOUD_URL}/transactions",
+            headers=headers,
+            timeout=10
+        )
+
+        try:
+            return jsonify(cloud_response.json())
+        except Exception:
+            return jsonify({
+                "status": "error",
+                "message": "Cloud response was not JSON",
+                "cloud_http_status": cloud_response.status_code,
+                "cloud_response": cloud_response.text
+            })
+
+    except Exception as error:
+        return jsonify({
+            "status": "error",
+            "message": "Failed to fetch transactions from cloud container",
+            "error": str(error)
+        }), 500
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8080)
+```
+
+---
+
+## 6.2 Create Client `requirements.txt`
+
+```powershell
+notepad requirements.txt
+```
+
+Paste:
 
 ```text
-Docker Desktop
-This project folder
-Cloudflare tunnel URL
-Demo token
+flask
+requests
 ```
 
 ---
 
-## Step 1: Open Docker Desktop
-
-Start Docker Desktop and wait until it is fully running.
-
-Verify using PowerShell:
+## 6.3 Create Client `Dockerfile`
 
 ```powershell
-docker version
+notepad Dockerfile
 ```
 
-Both `Client` and `Server` details should appear.
+Paste:
 
----
+```dockerfile
+FROM python:3.12-slim
 
-## Step 2: Open the project folder
+WORKDIR /app
 
-Example:
+COPY requirements.txt .
 
-```powershell
-cd C:\Users\acer\projects\docker-client-webapp-demo
-```
+RUN pip install --no-cache-dir -r requirements.txt
 
-Check files:
+COPY app.py .
 
-```powershell
-ls
-```
+EXPOSE 8080
 
-Expected files:
-
-```text
-app.py
-requirements.txt
-Dockerfile
-README.md
+CMD ["python", "app.py"]
 ```
 
 ---
 
-## Step 3: Build the client image
+## 6.4 Build Client Image
 
 ```powershell
 docker build -t docker-client-webapp .
 ```
 
-This creates the local Docker image.
-
 ---
 
-## Step 4: Run the client container
+# 7. Run Client Container
 
-Replace this value:
+Replace:
 
 ```text
 https://NEW-TUNNEL-URL.trycloudflare.com
 ```
 
-with the current Cloudflare tunnel URL given by the demo host.
+with the Cloudflare tunnel URL generated from the VPS.
 
-### Client 1
+Example:
+
+```text
+https://random-demo-url.trycloudflare.com
+```
+
+---
+
+## Client 1
 
 ```powershell
 docker run -d `
@@ -265,7 +799,7 @@ docker run -d `
   docker-client-webapp
 ```
 
-Open in browser:
+Open:
 
 ```text
 http://localhost:8080
@@ -277,7 +811,7 @@ Click:
 Connect to Cloud Container
 ```
 
-Expected response:
+Expected reply:
 
 ```text
 Hello to server1, from the cloud container
@@ -285,19 +819,7 @@ Hello to server1, from the cloud container
 
 ---
 
-# 5. Running on Multiple Laptops
-
-Each laptop can use the same local port:
-
-```text
-8080
-```
-
-Because every laptop has its own localhost.
-
-Only change the `CLIENT_ID`.
-
-## Team Member 2
+## Client 2
 
 ```powershell
 docker run -d `
@@ -315,7 +837,7 @@ Open:
 http://localhost:8080
 ```
 
-Expected response:
+Expected reply:
 
 ```text
 Hello to server2, from the cloud container
@@ -323,7 +845,7 @@ Hello to server2, from the cloud container
 
 ---
 
-## Team Member 3
+## Client 3
 
 ```powershell
 docker run -d `
@@ -337,25 +859,9 @@ docker run -d `
 
 ---
 
-## Team Member 4
+# 8. Multiple Client Containers on Same Laptop
 
-```powershell
-docker run -d `
-  --name client-server4 `
-  -p 8080:8080 `
-  -e CLOUD_URL="https://NEW-TUNNEL-URL.trycloudflare.com" `
-  -e DEMO_TOKEN="secret-sauce" `
-  -e CLIENT_ID="server4" `
-  docker-client-webapp
-```
-
----
-
-# 6. Running Multiple Clients on the Same Laptop
-
-If multiple client containers are running on the same laptop, use different host ports.
-
-Example:
+If running multiple clients on one laptop, use different host ports.
 
 ```powershell
 docker run -d `
@@ -386,17 +892,15 @@ http://localhost:8081
 
 ---
 
-# 7. View Transaction History
+# 9. View Transactions
 
-Transaction history can be viewed from the webapp using the:
+Use the webapp button:
 
 ```text
 View Transactions
 ```
 
-button.
-
-It can also be tested manually from PowerShell:
+Or test manually from PowerShell:
 
 ```powershell
 Invoke-RestMethod `
@@ -406,58 +910,136 @@ Invoke-RestMethod `
   }
 ```
 
----
+Or from VPS:
 
-# 8. Important Notes
-
-## Cloudflare URL changes every time
-
-Cloudflare Quick Tunnel gives a temporary URL.
-
-If the tunnel is restarted, a new URL is generated.
-
-When a new URL is generated, old local client containers must be removed and recreated with the new `CLOUD_URL`.
-
----
-
-## Token must match
-
-The same token must be used in:
-
-```text
-Cloud server container
-Local client container
-Manual API tests
+```bash
+cat cloud-server/data/transactions.json
 ```
 
-Current demo token:
+---
 
-```text
-secret-sauce
+# 10. Clear Transaction History
+
+On VPS, from the project root or cloud-server folder:
+
+```bash
+echo "[]" > cloud-server/data/transactions.json
 ```
 
-If the token is wrong, `/hello` and `/transactions` will fail.
+If already inside `cloud-server`:
+
+```bash
+echo "[]" > data/transactions.json
+```
 
 ---
 
-## Existing containers do not automatically update environment variables
+# 11. Restarting the Demo Tomorrow
 
-If the tunnel URL or token changes, do this:
+## On VPS
+
+Start cloud container:
+
+```bash
+docker start cloud-container
+```
+
+Test:
+
+```bash
+curl http://localhost:5000
+```
+
+Start Cloudflare tunnel:
+
+```bash
+cloudflared tunnel --url http://localhost:5000
+```
+
+Copy the new Cloudflare URL.
+
+---
+
+## On Client Laptop
+
+Stop and remove old client container:
 
 ```powershell
 docker stop client-server1
 docker rm client-server1
 ```
 
-Then run the container again with the new environment variables.
+Run again with the new Cloudflare URL:
+
+```powershell
+docker run -d `
+  --name client-server1 `
+  -p 8080:8080 `
+  -e CLOUD_URL="https://NEW-TUNNEL-URL.trycloudflare.com" `
+  -e DEMO_TOKEN="secret-sauce" `
+  -e CLIENT_ID="server1" `
+  docker-client-webapp
+```
+
+Open:
+
+```text
+http://localhost:8080
+```
 
 ---
 
-# 9. Troubleshooting
+# 12. Important Notes
 
-## Problem: Docker API error on Windows
+## Same Token Everywhere
 
-Example error:
+The same token must be used in:
+
+```text
+Cloud container
+Client container
+Manual API tests
+```
+
+Example:
+
+```text
+secret-sauce
+```
+
+If token is different, `/hello` and `/transactions` will fail.
+
+---
+
+## Cloudflare URL Changes
+
+Cloudflare Quick Tunnel generates a temporary URL.
+
+If the tunnel is restarted, a new URL is created.
+
+When URL changes, recreate client containers with the new `CLOUD_URL`.
+
+---
+
+## Do Not Expose VPS Public IP
+
+For safer demo:
+
+```bash
+-p 127.0.0.1:5000:5000
+```
+
+This exposes the cloud container only to VPS localhost.
+
+Cloudflare tunnel forwards traffic to localhost.
+
+---
+
+# 13. Troubleshooting
+
+## Docker Desktop not running
+
+Error example:
 
 ```text
 failed to connect to the docker API
@@ -466,10 +1048,10 @@ failed to connect to the docker API
 Fix:
 
 ```text
-Start Docker Desktop and wait until it is fully running.
+Start Docker Desktop and wait until it is running.
 ```
 
-Then verify:
+Check:
 
 ```powershell
 docker version
@@ -477,43 +1059,17 @@ docker version
 
 ---
 
-## Problem: Dockerfile not found
-
-Error:
-
-```text
-failed to read dockerfile: open Dockerfile: no such file or directory
-```
+## Dockerfile saved as Dockerfile.txt
 
 Fix:
-
-Check if the file is saved as:
-
-```text
-Dockerfile.txt
-```
-
-Rename it:
 
 ```powershell
 Rename-Item Dockerfile.txt Dockerfile
 ```
 
-Then build again:
-
-```powershell
-docker build -t docker-client-webapp .
-```
-
 ---
 
-## Problem: Container name already exists
-
-Error:
-
-```text
-container name is already in use
-```
+## Container name already exists
 
 Fix:
 
@@ -522,19 +1078,19 @@ docker stop client-server1
 docker rm client-server1
 ```
 
-Then run the container again.
+Then run again.
 
 ---
 
-## Problem: Port 8080 already in use
+## Port 8080 already used
 
-Use another port:
+Use another host port:
 
 ```powershell
 -p 8081:8080
 ```
 
-Then open:
+Open:
 
 ```text
 http://localhost:8081
@@ -542,18 +1098,16 @@ http://localhost:8081
 
 ---
 
-## Problem: Cloudflare gives 502 error
+## Cloudflare gives 502
 
-This usually means Cloudflare cannot reach the VPS container.
-
-On VPS, check:
+Check cloud container on VPS:
 
 ```bash
 docker ps
 curl http://localhost:5000
 ```
 
-Restart tunnel correctly:
+Restart tunnel:
 
 ```bash
 cloudflared tunnel --url http://localhost:5000
@@ -573,15 +1127,15 @@ http:localhost:5000
 
 ---
 
-## Problem: Transactions not showing
+## Transactions not showing
 
-Check the token:
+Check token:
 
 ```text
 X-Demo-Token must match DEMO_TOKEN
 ```
 
-Check from PowerShell:
+Test:
 
 ```powershell
 Invoke-RestMethod `
@@ -593,84 +1147,49 @@ Invoke-RestMethod `
 
 ---
 
-# 10. Useful Docker Commands
+# 14. Useful Commands
 
-Check running containers:
+## Cloud Server
+
+```bash
+docker ps
+docker ps -a
+docker logs cloud-container
+docker stop cloud-container
+docker start cloud-container
+docker rm cloud-container
+```
+
+## Client Laptop
 
 ```powershell
 docker ps
-```
-
-Check all containers:
-
-```powershell
 docker ps -a
-```
-
-View logs:
-
-```powershell
 docker logs client-server1
-```
-
-Stop container:
-
-```powershell
 docker stop client-server1
-```
-
-Remove container:
-
-```powershell
 docker rm client-server1
 ```
 
-Remove image:
-
-```powershell
-docker rmi docker-client-webapp
-```
-
 ---
 
-# 11. Demo Explanation
+# 15. Cleanup After Demo
 
-Use this explanation during presentation:
-
-```text
-This demo shows Docker container-to-container communication over a real network.
-
-The client container runs on a local laptop. The cloud server container runs on a VPS.
-
-When the user clicks the Connect button, the browser sends a request to the local client webapp container. The local client container then sends an HTTP request to the cloud container through a temporary Cloudflare tunnel.
-
-The cloud container replies individually based on the client ID, such as server1, server2, or server3. It also stores each transaction with timestamp in a JSON file.
-
-This proves that Docker containers running on different machines can communicate with each other over the internet.
-```
-
----
-
-# 12. Cleanup After Demo
-
-On each team member laptop:
+## On Client Laptop
 
 ```powershell
 docker stop client-server1
 docker rm client-server1
 ```
 
-Use the correct container name for each laptop.
+Use the correct client container name.
 
-On VPS:
+## On VPS
 
-Stop the Cloudflare tunnel:
+Stop Cloudflare tunnel:
 
 ```text
 CTRL + C
 ```
-
-After stopping the tunnel, the public URL becomes invalid.
 
 Optional: stop cloud container:
 
@@ -678,8 +1197,26 @@ Optional: stop cloud container:
 docker stop cloud-container
 ```
 
-Optional: clear transaction history:
+Optional: clear transactions:
 
 ```bash
-echo "[]" > data/transactions.json
+echo "[]" > cloud-server/data/transactions.json
+```
+
+---
+
+# 16. Presentation Explanation
+
+Use this explanation:
+
+```text
+This project demonstrates Docker container-to-container communication over a real network.
+
+The client container runs on a local laptop. The cloud server container runs on a VPS.
+
+When the user clicks the Connect button, the browser sends a request to the local client webapp container. Then the local client container sends an HTTP request to the cloud container through a temporary Cloudflare tunnel.
+
+The cloud container replies individually based on the client ID, such as server1 or server2. It also stores each transaction with timestamp in a JSON file.
+
+This proves that Docker containers running on different machines can communicate with each other over the internet.
 ```
